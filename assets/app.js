@@ -11,8 +11,19 @@
   let sb = null;
   if (HAS_SUPABASE) {
     try {
+      // Abort any hung Supabase request after 30s so the UI never waits forever.
+      const fetchWithTimeout = (input, init = {}) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30000);
+        if (init && init.signal) {
+          if (init.signal.aborted) controller.abort();
+          else init.signal.addEventListener('abort', () => controller.abort(), { once: true });
+        }
+        return fetch(input, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer));
+      };
       sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey, {
         auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
+        global: { fetch: fetchWithTimeout },
       });
     } catch (err) {
       console.error('Supabase init failed', err);
@@ -21,6 +32,7 @@
   }
 
   const INTERNAL_DOMAIN = 'novarp.local';
+  const PROFILE_CACHE_KEY = 'novarp_profile_v1';
   const TABS = ['regulation', 'memos', 'reprimands', 'cheat'];
   const ROLE_LABELS = { admin: 'Администратор', editor: 'Редактор', owner: 'Владелец' };
   const KIND_META = {
@@ -438,26 +450,72 @@
     }
   }
 
+  function readCachedProfile(userId) {
+    try {
+      const raw = localStorage.getItem(PROFILE_CACHE_KEY);
+      if (!raw) return null;
+      const p = JSON.parse(raw);
+      if (!p || String(p.id) !== String(userId) || !p.is_active) return null;
+      if (!['admin', 'editor', 'owner'].includes(p.role)) return null;
+      return { id: p.id, login: p.login, display_name: p.display_name, role: p.role, is_active: true };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveCachedProfile(profile) {
+    if (!profile) return;
+    try {
+      localStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify({
+        id: profile.id,
+        login: profile.login,
+        display_name: profile.display_name,
+        role: profile.role,
+        is_active: profile.is_active !== false,
+      }));
+    } catch (_) {}
+  }
+
+  function clearCachedProfile() {
+    try { localStorage.removeItem(PROFILE_CACHE_KEY); } catch (_) {}
+  }
+
   function clearProfile() {
     state.profile = null;
     state.session = null;
+    clearCachedProfile();
     updateAuthUI();
   }
 
   async function fetchProfile(userId) {
     if (!sb) return false;
-    const { data, error } = await withTimeout(
-      sb
-        .from('profiles')
-        .select('id, login, display_name, role, is_active')
-        .eq('id', userId)
-        .maybeSingle(),
-      12000,
-      'Сервер данных не отвечает. Попробуйте ещё раз.'
-    );
-    if (error || !data) return false;
-    if (!data.is_active) return false;
-    state.profile = data;
+    let result = null;
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const { data, error } = await withTimeout(
+          sb
+            .from('profiles')
+            .select('id, login, display_name, role, is_active')
+            .eq('id', userId)
+            .maybeSingle(),
+          20000,
+          'Сервер данных не отвечает. Попробуйте ещё раз.'
+        );
+        if (error) throw new Error(error.message || 'Ошибка загрузки профиля');
+        result = data;
+        lastError = null;
+        break;
+      } catch (err) {
+        lastError = err;
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 900));
+      }
+    }
+    if (lastError) throw lastError;
+    if (!result) return false;
+    if (!result.is_active) return false;
+    state.profile = result;
+    saveCachedProfile(result);
     return true;
   }
 
@@ -500,7 +558,7 @@
         email: `${cleanLogin}@${INTERNAL_DOMAIN}`,
         password: String(password),
       }),
-      15000,
+      32000,
       'Сервер авторизации не отвечает. Проверьте соединение и попробуйте ещё раз.'
     );
     if (error || !data || !data.session) throw new Error('Неверный логин или пароль');
@@ -509,13 +567,15 @@
     try {
       ok = await fetchProfile(data.session.user.id);
     } catch (err) {
-      await sb.auth.signOut().catch(() => {});
-      state.session = null;
+      // Auth succeeded — keep the session and cached login for auto-login; show the error.
+      state.session = data.session;
       state.profile = null;
-      throw err;
+      updateAuthUI();
+      throw new Error('Вход выполнен, но профиль не загрузился из-за связи. Обновите страницу — вход сохранится автоматически.');
     }
     if (!ok) {
       await sb.auth.signOut().catch(() => {});
+      clearCachedProfile();
       state.session = null;
       state.profile = null;
       throw new Error('Аккаунт отключён или профиль не найден');
@@ -609,7 +669,7 @@
         sb.from('rules').select('id, section_id, num, text, sanction, notes, sort_order').order('sort_order').order('id'),
         sb.from('memos').select('id, title, category, content, sort_order, is_published, updated_at').order('sort_order').order('id'),
       ]),
-      14000,
+      22000,
       'Сервер данных не отвечает'
     );
     if (secRes.error) throw secRes.error;
@@ -644,7 +704,7 @@
       if (lastError) throw lastError;
       state.dataSource = 'supabase';
       try {
-        state.reprimands = await withTimeout(fetchReprimandsData(), 10000, 'timeout');
+        state.reprimands = await withTimeout(fetchReprimandsData(), 16000, 'timeout');
       } catch (err) {
         console.warn('Reprimands load failed:', err);
       }
@@ -2132,6 +2192,14 @@
       if (active) positionIndicator(active);
     }, 100));
 
+    // Reconnect data automatically when the network comes back or the tab is refocused.
+    window.addEventListener('online', () => {
+      if (sb && state.dataSource !== 'supabase') loadRemoteData({ silent: true });
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && sb && isLoggedIn() && state.dataSource !== 'supabase') loadRemoteData({ silent: true });
+    });
+
     document.addEventListener('keydown', (e) => {
       // focus trap for open modals (simple)
       if (e.key !== 'Tab') return;
@@ -2163,26 +2231,54 @@
   }
 
   /* ------------------------------------------------------------------ init */
+  async function refreshProfileInBackground(session) {
+    try {
+      const ok = await fetchProfile(session.user.id);
+      if (!ok) {
+        const hadProfile = !!state.profile;
+        clearCachedProfile();
+        await sb.auth.signOut().catch(() => {});
+        state.profile = null;
+        state.session = null;
+        updateAuthUI();
+        if (hadProfile) toast('Аккаунт отключён или профиль не найден', 'error', 5000);
+        return;
+      }
+      updateAuthUI();
+    } catch (err) {
+      // Network problems: keep the cached profile, so auto-login still works offline.
+      console.warn('Profile refresh failed:', err);
+      if (state.profile) updateAuthUI();
+    }
+  }
+
   async function initAuth() {
     if (!sb) { updateAuthUI(); return; }
     try {
-      const { data } = await sb.auth.getSession();
-      const session = data && data.session;
+      let session = null;
+      try {
+        const res = await withTimeout(sb.auth.getSession(), 8000, 'timeout');
+        session = res && res.data ? res.data.session : null;
+      } catch (err) {
+        console.warn('getSession failed:', err);
+      }
       if (session) {
         state.session = session;
-        const ok = await fetchProfile(session.user.id);
-        if (!ok) {
-          await sb.auth.signOut().catch(() => {});
-          state.session = null;
-          state.profile = null;
+        const cached = readCachedProfile(session.user.id);
+        if (cached) {
+          state.profile = cached;
+          updateAuthUI();
         }
+        updateAuthUI();
+        refreshProfileInBackground(session);
+      } else {
+        updateAuthUI();
       }
-      try {
-        const { data: boot } = await sb.rpc('needs_bootstrap');
-        state.needsBootstrap = boot === true;
-      } catch (_) {}
-      updateAuthUI();
-      await loadRemoteData({ silent: true });
+      // Never block the UI on this RPC; first-launch check happens in background.
+      withTimeout(sb.rpc('needs_bootstrap'), 8000, 'timeout')
+        .then(({ data, error }) => { if (!error) state.needsBootstrap = data === true; })
+        .catch(() => {});
+      loadRemoteData({ silent: true });
     } catch (err) {
       console.warn('Auth init error', err);
       updateAuthUI();
