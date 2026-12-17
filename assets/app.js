@@ -470,7 +470,10 @@
       loginForm.classList.remove('hidden');
       title.textContent = 'Вход в панель';
       sub.textContent = 'Введите логин и пароль, чтобы редактировать материалы.';
-      $('#passwordInput').value = '';
+      const loginInput = $('#loginInput');
+      const passwordInput = $('#passwordInput');
+      if (loginInput) loginInput.value = '';
+      if (passwordInput) passwordInput.value = '';
       const err = $('#loginError');
       if (err) err.classList.remove('show');
     }
