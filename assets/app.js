@@ -102,6 +102,14 @@
     };
   }
 
+  function withTimeout(promise, ms, message) {
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message || 'Превышено время ожидания')), ms);
+    });
+    return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+  }
+
   function pad2(n) {
     return String(n).padStart(2, '0');
   }
@@ -438,11 +446,15 @@
 
   async function fetchProfile(userId) {
     if (!sb) return false;
-    const { data, error } = await sb
-      .from('profiles')
-      .select('id, login, display_name, role, is_active')
-      .eq('id', userId)
-      .maybeSingle();
+    const { data, error } = await withTimeout(
+      sb
+        .from('profiles')
+        .select('id, login, display_name, role, is_active')
+        .eq('id', userId)
+        .maybeSingle(),
+      12000,
+      'Сервер данных не отвечает. Попробуйте ещё раз.'
+    );
     if (error || !data) return false;
     if (!data.is_active) return false;
     state.profile = data;
@@ -483,13 +495,25 @@
   async function doLogin(login, password) {
     const cleanLogin = String(login || '').trim().toLowerCase();
     if (!cleanLogin || !password) throw new Error('Введите логин и пароль');
-    const { data, error } = await sb.auth.signInWithPassword({
-      email: `${cleanLogin}@${INTERNAL_DOMAIN}`,
-      password: String(password),
-    });
-    if (error || !data.session) throw new Error('Неверный логин или пароль');
+    const { data, error } = await withTimeout(
+      sb.auth.signInWithPassword({
+        email: `${cleanLogin}@${INTERNAL_DOMAIN}`,
+        password: String(password),
+      }),
+      15000,
+      'Сервер авторизации не отвечает. Проверьте соединение и попробуйте ещё раз.'
+    );
+    if (error || !data || !data.session) throw new Error('Неверный логин или пароль');
     state.session = data.session;
-    const ok = await fetchProfile(data.session.user.id);
+    let ok = false;
+    try {
+      ok = await fetchProfile(data.session.user.id);
+    } catch (err) {
+      await sb.auth.signOut().catch(() => {});
+      state.session = null;
+      state.profile = null;
+      throw err;
+    }
     if (!ok) {
       await sb.auth.signOut().catch(() => {});
       state.session = null;
@@ -501,7 +525,7 @@
 
   async function logout() {
     if (!sb) return;
-    try { await sb.auth.signOut(); } catch (_) {}
+    try { await withTimeout(sb.auth.signOut(), 8000, 'timeout'); } catch (_) {}
     clearProfile();
     toast('Вы вышли из аккаунта');
     await loadRemoteData({ silent: true });
@@ -509,7 +533,11 @@
 
   async function invokeAdminUsers(body) {
     if (!sb) throw new Error('Supabase не настроен');
-    const { data, error } = await sb.functions.invoke('admin-users', { body });
+    const { data, error } = await withTimeout(
+      sb.functions.invoke('admin-users', { body }),
+      20000,
+      'Сервер не отвечает. Попробуйте ещё раз.'
+    );
     if (error) {
       let message = error.message || 'Ошибка серверной функции';
       try {
@@ -577,12 +605,16 @@
   async function loadRemoteData({ silent = false } = {}) {
     if (!sb) return false;
     try {
-      const [secRes, ruleRes, memoRes, repData] = await Promise.all([
-        sb.from('sections').select('id, number, title').order('number'),
-        sb.from('rules').select('id, section_id, num, text, sanction, notes, sort_order').order('sort_order').order('id'),
-        sb.from('memos').select('id, title, category, content, sort_order, is_published, updated_at').order('sort_order').order('id'),
-        fetchReprimandsData(),
-      ]);
+      const [secRes, ruleRes, memoRes, repData] = await withTimeout(
+        Promise.all([
+          sb.from('sections').select('id, number, title').order('number'),
+          sb.from('rules').select('id, section_id, num, text, sanction, notes, sort_order').order('sort_order').order('id'),
+          sb.from('memos').select('id, title, category, content, sort_order, is_published, updated_at').order('sort_order').order('id'),
+          fetchReprimandsData(),
+        ]),
+        18000,
+        'Сервер данных не отвечает'
+      );
       if (secRes.error) throw secRes.error;
       if (ruleRes.error) throw ruleRes.error;
       if (memoRes.error) throw memoRes.error;
@@ -1938,12 +1970,16 @@
           btn.disabled = true;
           btn.classList.add('loading');
           await doLogin(login, password);
+          btn.disabled = false;
+          btn.classList.remove('loading');
           closeModal('loginModal');
           toast(`Добро пожаловать, ${state.profile.display_name || state.profile.login}!`, 'success');
-          await loadRemoteData({ silent: true });
           $('#passwordInput').value = '';
+          loadRemoteData({ silent: true });
         } catch (err) {
           showFormError($('#loginError'), (err && err.message) || 'Не удалось войти');
+          btn.disabled = false;
+          btn.classList.remove('loading');
         } finally {
           btn.disabled = false;
           btn.classList.remove('loading');
@@ -1972,8 +2008,7 @@
           await doLogin(login, password);
           closeModal('loginModal');
           toast('Аккаунт владельца создан — вы вошли', 'success');
-          await loadRemoteData({ silent: true });
-          showCreds(login, password, 'Владелец создан. Данные для входа:');
+          loadRemoteData({ silent: true });
         } catch (err) {
           showFormError($('#bootstrapError'), (err && err.message) || 'Не удалось создать владельца');
         } finally {
