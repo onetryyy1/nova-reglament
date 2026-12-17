@@ -561,7 +561,15 @@
       32000,
       'Сервер авторизации не отвечает. Проверьте соединение и попробуйте ещё раз.'
     );
-    if (error || !data || !data.session) throw new Error('Неверный логин или пароль');
+    if (error) {
+      const errMsg = String(error.message || '');
+      const status = Number(error.status || 0);
+      const isNetwork = error.name === 'AuthRetryableFetchError' || status === 0 || status >= 500 || /fetch|network|abort|timeout/i.test(errMsg);
+      throw new Error(isNetwork
+        ? 'Сервер авторизации не отвечает. Проверьте соединение и попробуйте ещё раз.'
+        : 'Неверный логин или пароль');
+    }
+    if (!data || !data.session) throw new Error('Неверный логин или пароль');
     state.session = data.session;
     let ok = false;
     try {
