@@ -1956,16 +1956,18 @@
         e.preventDefault();
         showFormError($('#bootstrapError'), '');
         const btn = $('#bootstrapSubmit');
+        const code = $('#bootCode').value.trim();
         const login = $('#bootLogin').value.trim().toLowerCase();
         const displayName = $('#bootName').value.trim();
         const password = $('#bootPassword').value;
         try {
+          if (!code) throw new Error('Введите код первичной настройки');
           if (!/^[a-zA-Z0-9_.-]{2,32}$/.test(login)) throw new Error('Логин: 2–32 символа, только латиница, цифры, точка, дефис, подчёркивание');
           if (!displayName) throw new Error('Укажите отображаемое имя');
           if (password.length < 6) throw new Error('Пароль должен быть не короче 6 символов');
           btn.disabled = true;
           btn.classList.add('loading');
-          await invokeAdminUsers({ action: 'bootstrap', login, password, display_name: displayName });
+          await invokeAdminUsers({ action: 'bootstrap', code, login, password, display_name: displayName });
           state.needsBootstrap = false;
           await doLogin(login, password);
           closeModal('loginModal');
