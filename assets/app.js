@@ -1779,6 +1779,7 @@
     const el = document.getElementById(anchor);
     if (!el) return false;
     if (state.tab !== 'regulation') switchTab('regulation', { animate: false, updateUrl: false });
+    try { history.replaceState(null, '', location.pathname + location.search.replace(/([?&])tab=[^&]*&?/, '$1').replace(/[?&]$/, '') + '#' + anchor); } catch (_) {}
     if (state.search) applyRulesFilter('', { focus: false });
     requestAnimationFrame(() => {
       scrollToEl(el, 110, animate);
