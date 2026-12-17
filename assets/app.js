@@ -602,40 +602,58 @@
     }));
   }
 
+  async function fetchCoreData() {
+    const [secRes, ruleRes, memoRes] = await withTimeout(
+      Promise.all([
+        sb.from('sections').select('id, number, title').order('number'),
+        sb.from('rules').select('id, section_id, num, text, sanction, notes, sort_order').order('sort_order').order('id'),
+        sb.from('memos').select('id, title, category, content, sort_order, is_published, updated_at').order('sort_order').order('id'),
+      ]),
+      14000,
+      'Сервер данных не отвечает'
+    );
+    if (secRes.error) throw secRes.error;
+    if (ruleRes.error) throw ruleRes.error;
+    if (memoRes.error) throw memoRes.error;
+    state.sections = normalizeSections(secRes.data || [], ruleRes.data || []);
+    state.memos = (memoRes.data || []).map((m) => ({
+      id: m.id,
+      title: m.title,
+      category: m.category || '',
+      content: m.content || '',
+      sort_order: m.sort_order || 0,
+      is_published: m.is_published !== false,
+      updated_at: m.updated_at,
+    }));
+  }
+
   async function loadRemoteData({ silent = false } = {}) {
     if (!sb) return false;
     try {
-      const [secRes, ruleRes, memoRes, repData] = await withTimeout(
-        Promise.all([
-          sb.from('sections').select('id, number, title').order('number'),
-          sb.from('rules').select('id, section_id, num, text, sanction, notes, sort_order').order('sort_order').order('id'),
-          sb.from('memos').select('id, title, category, content, sort_order, is_published, updated_at').order('sort_order').order('id'),
-          fetchReprimandsData(),
-        ]),
-        18000,
-        'Сервер данных не отвечает'
-      );
-      if (secRes.error) throw secRes.error;
-      if (ruleRes.error) throw ruleRes.error;
-      if (memoRes.error) throw memoRes.error;
-      state.sections = normalizeSections(secRes.data || [], ruleRes.data || []);
-      state.memos = (memoRes.data || []).map((m) => ({
-        id: m.id,
-        title: m.title,
-        category: m.category || '',
-        content: m.content || '',
-        sort_order: m.sort_order || 0,
-        is_published: m.is_published !== false,
-        updated_at: m.updated_at,
-      }));
-      state.reprimands = repData;
+      let lastError = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          await fetchCoreData();
+          lastError = null;
+          break;
+        } catch (err) {
+          lastError = err;
+          if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 700));
+        }
+      }
+      if (lastError) throw lastError;
       state.dataSource = 'supabase';
+      try {
+        state.reprimands = await withTimeout(fetchReprimandsData(), 10000, 'timeout');
+      } catch (err) {
+        console.warn('Reprimands load failed:', err);
+      }
       renderAll();
       return true;
     } catch (err) {
       console.warn('Remote data load failed:', err);
       if (!silent) toast('Не удалось загрузить данные с сервера — показана резервная версия.', 'error', 5000);
-      state.dataSource = 'static';
+      if (state.dataSource !== 'supabase') state.dataSource = 'static';
       return false;
     }
   }
@@ -763,8 +781,8 @@
             <span class="sanction ${sev.cls}"></span>
             <div class="rule-actions">
               <button class="icon-btn" data-action="copy-link" data-num="${esc(rule.num)}" title="Скопировать ссылку на пункт" aria-label="Скопировать ссылку на пункт" type="button">${ICON.link}</button>
-              <button class="icon-btn editor-only" data-action="edit-rule" data-section="${sec.number}" data-rule="${rule.id ?? ''}" title="Редактировать пункт" aria-label="Редактировать пункт" type="button">${ICON.edit}</button>
-              <button class="icon-btn danger editor-only" data-action="delete-rule" data-section="${sec.number}" data-rule="${rule.id ?? ''}" title="Удалить пункт" aria-label="Удалить пункт" type="button">${ICON.trash}</button>
+              <button class="icon-btn editor-only" data-action="edit-rule" data-section="${sec.number}" data-rule="${rule.id ?? ''}" data-num="${esc(rule.num)}" title="Редактировать пункт" aria-label="Редактировать пункт" type="button">${ICON.edit}</button>
+              <button class="icon-btn danger editor-only" data-action="delete-rule" data-section="${sec.number}" data-rule="${rule.id ?? ''}" data-num="${esc(rule.num)}" title="Удалить пункт" aria-label="Удалить пункт" type="button">${ICON.trash}</button>
             </div>
           </div>`;
         list.appendChild(card);
@@ -890,8 +908,8 @@
           <div class="memo-foot">
             <span>${m.updated_at ? 'Обновлено: ' + esc(formatDate(m.updated_at)) : 'Памятка'}</span>
             <div class="memo-actions">
-              <button class="icon-btn editor-only" data-action="edit-memo" data-id="${m.id}" title="Редактировать памятку" aria-label="Редактировать памятку" type="button">${ICON.edit}</button>
-              <button class="icon-btn danger editor-only" data-action="delete-memo" data-id="${m.id}" title="Удалить памятку" aria-label="Удалить памятку" type="button">${ICON.trash}</button>
+              <button class="icon-btn editor-only" data-action="edit-memo" data-id="${m.id}" data-memo-title="${esc(m.title)}" title="Редактировать памятку" aria-label="Редактировать памятку" type="button">${ICON.edit}</button>
+              <button class="icon-btn danger editor-only" data-action="delete-memo" data-id="${m.id}" data-memo-title="${esc(m.title)}" title="Удалить памятку" aria-label="Удалить памятку" type="button">${ICON.trash}</button>
             </div>
           </div>
         </article>`)
@@ -1183,20 +1201,36 @@
 
   /* ------------------------------------------------------------------ rule / section actions */
   function assertBackend() {
-    if (state.dataSource !== 'supabase' || !sb) {
-      throw new Error('Нет подключения к базе данных. Проверьте настройки Supabase.');
+    if (!sb || !isLoggedIn()) throw new Error('Требуется вход');
+    if (state.dataSource !== 'supabase') {
+      throw new Error('Нет связи с базой данных. Обновите страницу и попробуйте снова.');
     }
-    if (!isLoggedIn()) throw new Error('Требуется вход');
+  }
+
+  async function ensureReady() {
+    if (!sb || !isLoggedIn()) {
+      toast('Требуется вход', 'error');
+      return false;
+    }
+    if (state.dataSource === 'supabase') return true;
+    toast('Подключаемся к базе данных…', 'info', 1600);
+    const ok = await loadRemoteData({ silent: true });
+    if (!ok || state.dataSource !== 'supabase') {
+      toast('Не удалось подключиться к базе данных. Проверьте соединение и обновите страницу.', 'error', 5000);
+      return false;
+    }
+    return true;
   }
 
   function findSection(num) {
     return state.sections.find((s) => s.number === Number(num));
   }
 
-  function findRule(sectionNum, ruleId) {
+  function findRule(sectionNum, ruleId, ruleNum) {
     const sec = findSection(sectionNum);
     if (!sec) return { sec: null, rule: null };
-    const rule = sec.rules.find((r) => String(r.id) === String(ruleId)) || null;
+    let rule = sec.rules.find((r) => String(r.id) === String(ruleId)) || null;
+    if (!rule && ruleNum) rule = sec.rules.find((r) => r.num === ruleNum) || null;
     return { sec, rule };
   }
 
@@ -1215,10 +1249,11 @@
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'ru'));
   }
 
-  function openRuleModal(mode, sectionNum, ruleId) {
-    const { sec, rule } = mode === 'edit' ? findRule(sectionNum, ruleId) : { sec: findSection(sectionNum), rule: null };
+  function openRuleModal(mode, sectionNum, ruleId, ruleNum) {
+    const { sec, rule } = mode === 'edit' ? findRule(sectionNum, ruleId, ruleNum) : { sec: findSection(sectionNum), rule: null };
     if (mode === 'edit' && (!sec || !rule)) { toast('Пункт не найден', 'error'); return; }
     if (!sec) { toast('Раздел не найден', 'error'); return; }
+    if (sec.id == null) { toast('Данные ещё не загружены с сервера. Попробуйте ещё раз.', 'error'); return; }
     const sectionOptions = state.sections.map((s) => ({ value: s.id, label: `${pad2(s.number)} · ${s.title}` }));
     const fields = [
       [
@@ -1351,8 +1386,8 @@
     });
   }
 
-  function deleteRule(sectionNum, ruleId) {
-    const { sec, rule } = findRule(sectionNum, ruleId);
+  function deleteRule(sectionNum, ruleId, ruleNum) {
+    const { sec, rule } = findRule(sectionNum, ruleId, ruleNum);
     if (!sec || !rule) return;
     confirmDialog('Удалить пункт?', `Пункт ${rule.num} будет удалён из регламента. Это действие нельзя отменить.`, 'Удалить', async () => {
       try {
@@ -1415,8 +1450,14 @@
   }
 
   /* ------------------------------------------------------------------ memo actions */
-  function openMemoModal(mode, id) {
-    const memo = mode === 'edit' ? state.memos.find((m) => String(m.id) === String(id)) : null;
+  function findMemo(id, title) {
+    let memo = state.memos.find((m) => String(m.id) === String(id)) || null;
+    if (!memo && title) memo = state.memos.find((m) => m.title === title) || null;
+    return memo;
+  }
+
+  function openMemoModal(mode, id, title) {
+    const memo = mode === 'edit' ? findMemo(id, title) : null;
     if (mode === 'edit' && !memo) { toast('Памятка не найдена', 'error'); return; }
     const fields = [
       [
@@ -1483,8 +1524,8 @@
     });
   }
 
-  function deleteMemo(id) {
-    const memo = state.memos.find((m) => String(m.id) === String(id));
+  function deleteMemo(id, title) {
+    const memo = findMemo(id, title);
     if (!memo) return;
     confirmDialog('Удалить памятку?', `Памятка «${memo.title}» будет удалена. Это действие нельзя отменить.`, 'Удалить', async () => {
       try {
@@ -1887,24 +1928,28 @@
     // rules container delegation
     const rulesCont = $('#rulesContainer');
     if (rulesCont) {
-      rulesCont.addEventListener('click', (e) => {
+      rulesCont.addEventListener('click', async (e) => {
         const btn = e.target.closest('[data-action]');
         if (!btn) return;
         const action = btn.dataset.action;
-        if (action === 'copy-link') copyRuleLink(btn.dataset.num);
-        else if (action === 'edit-rule') openRuleModal('edit', btn.dataset.section, btn.dataset.rule);
-        else if (action === 'delete-rule') deleteRule(btn.dataset.section, btn.dataset.rule);
+        if (action === 'copy-link') {
+          copyRuleLink(btn.dataset.num);
+          return;
+        }
+        if (!(await ensureReady())) return;
+        if (action === 'edit-rule') openRuleModal('edit', btn.dataset.section, btn.dataset.rule, btn.dataset.num);
+        else if (action === 'delete-rule') deleteRule(btn.dataset.section, btn.dataset.rule, btn.dataset.num);
         else if (action === 'add-rule') openRuleModal('add', btn.dataset.section);
         else if (action === 'edit-section') openSectionModal('edit', btn.dataset.section);
         else if (action === 'delete-section') deleteSection(btn.dataset.section);
       });
     }
     const addSectionBtn = $('#addSectionBtn');
-    if (addSectionBtn) addSectionBtn.addEventListener('click', () => openSectionModal('add'));
+    if (addSectionBtn) addSectionBtn.addEventListener('click', async () => { if (await ensureReady()) openSectionModal('add'); });
 
     // memos
     const addMemoBtn = $('#addMemoBtn');
-    if (addMemoBtn) addMemoBtn.addEventListener('click', () => openMemoModal('add'));
+    if (addMemoBtn) addMemoBtn.addEventListener('click', async () => { if (await ensureReady()) openMemoModal('add'); });
     const memoSearch = $('#memoSearch');
     if (memoSearch) {
       memoSearch.addEventListener('input', debounce(() => { state.memoSearch = memoSearch.value; renderMemos(); }, 60));
@@ -1913,17 +1958,18 @@
     if (memoClear) memoClear.addEventListener('click', () => { state.memoSearch = ''; if (memoSearch) { memoSearch.value = ''; memoSearch.focus(); } renderMemos(); });
     const memosCont = $('#memosContainer');
     if (memosCont) {
-      memosCont.addEventListener('click', (e) => {
+      memosCont.addEventListener('click', async (e) => {
         const btn = e.target.closest('[data-action]');
         if (!btn) return;
-        if (btn.dataset.action === 'edit-memo') openMemoModal('edit', btn.dataset.id);
-        else if (btn.dataset.action === 'delete-memo') deleteMemo(btn.dataset.id);
+        if (!(await ensureReady())) return;
+        if (btn.dataset.action === 'edit-memo') openMemoModal('edit', btn.dataset.id, btn.dataset.memoTitle);
+        else if (btn.dataset.action === 'delete-memo') deleteMemo(btn.dataset.id, btn.dataset.memoTitle);
       });
     }
 
     // reprimands
     const addRepBtn = $('#addReprimandBtn');
-    if (addRepBtn) addRepBtn.addEventListener('click', openReprimandModal);
+    if (addRepBtn) addRepBtn.addEventListener('click', async () => { if (await ensureReady()) openReprimandModal(); });
     const repSearch = $('#repSearch');
     if (repSearch) repSearch.addEventListener('input', debounce(() => { state.repSearch = repSearch.value; renderReprimands(); }, 60));
     const repClear = $('#repSearchClear');
@@ -1940,9 +1986,11 @@
     }
     const repList = $('#reprimandsList');
     if (repList) {
-      repList.addEventListener('click', (e) => {
+      repList.addEventListener('click', async (e) => {
         const btn = e.target.closest('[data-action="delete-reprimand"]');
-        if (btn) deleteReprimand(btn.dataset.id);
+        if (!btn) return;
+        if (!(await ensureReady())) return;
+        deleteReprimand(btn.dataset.id);
       });
     }
 
