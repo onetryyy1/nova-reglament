@@ -268,7 +268,11 @@
       </form>
 
       <form id="bootstrapForm" class="form-grid hidden" autocomplete="off" novalidate>
-        <div class="bootstrap-note">Первый запуск: создайте аккаунт владельца. Он сможет создавать остальные аккаунты и редактировать материалы.</div>
+        <div class="bootstrap-note">Аккаунт владельца получает полный доступ: редактирование материалов и управление аккаунтами.</div>
+        <div class="field">
+          <label for="bootCode">Код первичной настройки</label>
+          <input class="input" id="bootCode" type="text" placeholder="Код из инструкции" autocomplete="off" spellcheck="false" required>
+        </div>
         <div class="field">
           <label for="bootLogin">Логин владельца</label>
           <input class="input" id="bootLogin" type="text" placeholder="owner" autocapitalize="none" spellcheck="false" required>
